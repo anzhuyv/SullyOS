@@ -24,6 +24,10 @@ import { getChatSendProgress, subscribeChatSendProgress, cancelChatSendProgress 
 import { createPortal } from 'react-dom';
 import { useOS } from '../context/OSContext';
 import { DB } from '../utils/db';
+import { loadCharacterImageConfig } from '../features/character-image/config';
+import { generateCharacterImage } from '../features/character-image/imageApi';
+import { evaluateCharacterImageNeed } from '../features/character-image/auto';
+import { loadCharacterImageAutoSettings } from '../features/character-image/config';
 import { isVisibleChatMessage } from '../utils/chatMessageVisibility';
 import { chatCharacterDisplayName } from '../utils/characterRemark';
 import { useChatViewportAnchor } from '../utils/useChatViewportAnchor';
@@ -197,6 +201,9 @@ const Chat: React.FC<{homePhone?:HomePhoneChatProps}> = ({homePhone}) => {
         } catch { return 0; }
     }, []);
     const [messages, setMessages] = useState<Message[]>([]);
+    const [characterImageGenerating, setCharacterImageGenerating] = useState(false);
+    const characterImageGenerationLockRef = useRef(false);
+    const characterImageAutoBusyRef = useRef(false);
     // 即时对话：这一轮已经交给云端、还没等到回复。它跟 isTyping 不一样——生成不在这台
     // 设备上跑，所以要扛得住关页面重开（记录落在 localStorage，见 amsgInstantChat）。
     const [instantChatPending, setInstantChatPending] = useState(false);
@@ -522,6 +529,7 @@ const Chat: React.FC<{homePhone?:HomePhoneChatProps}> = ({homePhone}) => {
         showError,
         setMessages: setMessagesFromGen,
         loadRefreshMessages,
+        onReplyComplete: handleAutoCharacterImageReply,
         onStreamPreviewHandover: registerStreamPreviewHandover,
         realtimeConfig,
         translationConfig: translationEnabled
@@ -1954,6 +1962,221 @@ const Chat: React.FC<{homePhone?:HomePhoneChatProps}> = ({homePhone}) => {
     };
 
     const [recordManagerOpen, setRecordManagerOpen] = useState(false);
+
+    // 手动/自动共用：独立图片 API → BlobRef → 聊天图片消息 → 内部相册。
+    async function generateAndSaveCharacterImage(
+        targetChar: NonNullable<typeof char>,
+        prompt: string,
+        contextMessages: Message[],
+        source: 'manual' | 'auto',
+    ): Promise<boolean> {
+        if (characterImageGenerationLockRef.current) return false;
+
+        const config = loadCharacterImageConfig();
+        if (!config.baseUrl || !config.apiKey || !config.model) {
+            if (source === 'manual') {
+                addToast('请先到设置 → 角色生图，填写图片 API 地址、Key 和模型', 'info');
+            }
+            return false;
+        }
+
+        characterImageGenerationLockRef.current = true;
+        setCharacterImageGenerating(true);
+
+        if (source === 'manual') {
+            setShowPanel('none');
+            addToast(`${targetChar.name}正在生成图片…`, 'info');
+        } else {
+            addToast(`${targetChar.name}正在生成图片…`, 'info');
+        }
+
+        try {
+            const result = await generateCharacterImage(config, prompt);
+            const imageSource = result.dataUrl || result.url;
+            if (!imageSource) throw new Error('图片服务没有返回图片内容');
+
+            const response = await fetch(imageSource);
+            if (!response.ok) throw new Error(`读取生成图片失败：HTTP ${response.status}`);
+            const blob = await response.blob();
+            if (!blob.type.startsWith('image/')) {
+                throw new Error('图片服务返回的内容不是有效图片');
+            }
+
+            const token = await putImageBlob(blob);
+            const timestamp = Date.now();
+
+            const messageId = await DB.saveMessage({
+                charId: targetChar.id,
+                role: 'assistant',
+                type: 'image',
+                content: token,
+                metadata: {
+                    source: source === 'auto'
+                        ? 'character-image-auto-generation'
+                        : 'character-image-generation',
+                    model: config.model,
+                },
+                timestamp,
+            });
+
+            let gallerySaved = true;
+        try {
+            await DB.saveGalleryImage({
+                    id: `img-${timestamp}-${messageId}`,
+                    charId: targetChar.id,
+                    url: token,
+                    timestamp,
+                    sourceMessageId: messageId,
+                    savedDate: localDateKey,
+                    chatContext: contextMessages.slice(-10).map(message => {
+                        const speaker = message.role === 'user' ? userProfile.name : targetChar.name;
+                        return `${speaker}: ${
+                            message.type === 'image' || message.type === 'emoji'
+                                ? '[图片消息]'
+                                : String(message.content || '').slice(0, 100)
+                        }`;
+                    }),
+                });
+        } catch (galleryError) {
+            gallerySaved = false;
+            console.warn('[CharacterImage] 相册保存失败，聊天图片仍已保存:', galleryError);
+        }
+
+        // 只有当前仍停留在该角色聊天页时才刷新当前视图。
+            if (activeCharIdRef.current === targetChar.id) {
+                await reloadMessages(visibleCount);
+            }
+
+            addToast(
+            gallerySaved
+                ? '角色图片已发送到聊天并保存至相册'
+                : '角色图片已发送到聊天，但相册保存失败',
+            gallerySaved ? 'success' : 'warning'
+        );
+            return true;
+        } catch (error: any) {
+            console.error('[CharacterImage] generation failed:', error);
+            addToast(error?.message || '角色图片生成失败', 'error');
+            return false;
+        } finally {
+            characterImageGenerationLockRef.current = false;
+            setCharacterImageGenerating(false);
+        }
+    }
+
+    // 手动入口：保留用户主动要求生成角色图片的能力。
+    const handleCharacterImageGeneration = async () => {
+        if (!char || characterImageGenerationLockRef.current) return;
+
+        const recentContext = messages.slice(-12).map(message => {
+            const speaker = message.role === 'user' ? userProfile.name : char.name;
+            const content = message.type === 'image' || message.type === 'emoji'
+                ? '[图片消息]'
+                : String(message.content || '').slice(0, 500);
+            return `${speaker}: ${content}`;
+        }).join('\n');
+
+        const prompt = [
+            `角色：${char.name}`,
+            `角色简介：${char.description || ''}`,
+            `角色设定：${char.systemPrompt || ''}`,
+            `世界观：${char.worldview || ''}`,
+            '请根据角色既有设定和当前对话，生成符合角色身份、外貌和当下情境的角色图片。',
+            '保持角色形象一致，不要把提示词、文字说明或聊天界面绘制进图片。',
+            '近期对话：',
+            recentContext,
+        ].filter(Boolean).join('\n\n');
+
+        await generateAndSaveCharacterImage(char, prompt, messages, 'manual');
+    };
+
+    // useChatAI 在回复成功落库后调用；异步判断和生图不阻塞聊天收尾。
+    async function handleAutoCharacterImageReply(payload: {
+        charId: string;
+        character: NonNullable<typeof char>;
+        reply: unknown;
+        contextMessages: Message[];
+    }): Promise<void> {
+        if (characterImageAutoBusyRef.current || characterImageGenerationLockRef.current) return;
+        if (!payload?.character || payload.charId !== payload.character.id) return;
+
+        const settings = loadCharacterImageAutoSettings();
+        if (!settings.autoEnabled || settings.dailyLimit <= 0 || settings.probability <= 0) return;
+
+        const imageConfig = loadCharacterImageConfig();
+        if (!imageConfig.baseUrl || !imageConfig.apiKey || !imageConfig.model) return;
+
+        const stateKey = `os_character_image_auto_state:${payload.charId}`;
+        const today = localDateKey;
+        let state: { lastGeneratedAt: number; dailyDate: string; dailyCount: number };
+
+        try {
+            const raw = localStorage.getItem(stateKey);
+            const saved = raw ? JSON.parse(raw) : {};
+            state = {
+                lastGeneratedAt: Number(saved.lastGeneratedAt) || 0,
+                dailyDate: typeof saved.dailyDate === 'string' ? saved.dailyDate : today,
+                dailyCount: Number(saved.dailyCount) || 0,
+            };
+        } catch {
+            state = { lastGeneratedAt: 0, dailyDate: today, dailyCount: 0 };
+        }
+
+        if (state.dailyDate !== today) {
+            state.dailyDate = today;
+            state.dailyCount = 0;
+        }
+
+        if (state.dailyCount >= settings.dailyLimit) return;
+
+        const cooldownMs = settings.cooldownMinutes * 60 * 1000;
+        if (state.lastGeneratedAt && Date.now() - state.lastGeneratedAt < cooldownMs) return;
+
+        characterImageAutoBusyRef.current = true;
+        try {
+            const decision = await evaluateCharacterImageNeed(
+                apiConfig,
+                payload.character,
+                payload.contextMessages,
+                String(payload.reply ?? ''),
+            );
+
+            if (!decision.shouldGenerate || !decision.imagePrompt) return;
+
+            // 概率只在模型认为当前情境值得生成后应用。
+            if (Math.random() * 100 >= settings.probability) return;
+
+            // 再检查一次，避免判断期间用户手动启动了生图。
+            if (characterImageGenerationLockRef.current) return;
+
+            // 记录自动生成次数与冷却，避免失败时连续重试刷请求。
+            state.lastGeneratedAt = Date.now();
+            state.dailyCount += 1;
+            localStorage.setItem(stateKey, JSON.stringify(state));
+
+            const prompt = [
+                `角色：${payload.character.name}`,
+                `角色简介：${payload.character.description || ''}`,
+                `角色设定：${payload.character.systemPrompt || ''}`,
+                `世界观：${payload.character.worldview || ''}`,
+                '保持角色既有外貌和形象一致，不要绘制文字、提示词或聊天界面。',
+                '当前情境图片描述：',
+                decision.imagePrompt,
+            ].join('\n\n');
+
+            await generateAndSaveCharacterImage(
+                payload.character,
+                prompt,
+                payload.contextMessages,
+                'auto',
+            );
+        } catch (error) {
+            console.warn('[CharacterImage] 自动感知失败，不影响聊天：', error);
+        } finally {
+            characterImageAutoBusyRef.current = false;
+        }
+    }
+
     const handlePanelAction = (type: string, payload?: any) => {
         // 只统计「打开某个面板 / 开关某个能力」这几个固定入口，名单写死在这里；
         // 选表情、选分类之类的动作不上报。
@@ -1968,6 +2191,7 @@ const Chat: React.FC<{homePhone?:HomePhoneChatProps}> = ({homePhone}) => {
             trackEvent('打开聊天功能面板项', { action: type });
         }
         switch (type) {
+            case 'character-image': void handleCharacterImageGeneration(); break;
             case 'export-chat': setShowPanel('none'); setRecordManagerOpen(true); break;
             case 'collaboration': setShowPanel('none'); setCollaborationOpen(true); break;
             case 'memory-link': openCalibration(); break;

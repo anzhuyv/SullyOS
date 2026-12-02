@@ -448,6 +448,14 @@ interface UseChatAIProps {
     loadRefreshMessages?: (charId: string) => Promise<Message[]>;
     /** 正式消息接替流式预览前同步登记 id，避免真实气泡重新播放入场动画。 */
     onStreamPreviewHandover?: (charId: string, messageIds: number[]) => void;
+    /** 本轮回复成功落库后触发，不阻塞聊天收尾。 */
+    onReplyComplete?: (payload: {
+        charId: string;
+        character: CharacterProfile;
+        reply: unknown;
+        contextMessages: Message[];
+    }) => void | Promise<void>;
+
     realtimeConfig: RealtimeConfig; // 实时配置（amsg2 工具排程要用，两个调用点都必传）
     translationConfig?: { enabled: boolean; sourceLang: string; targetLang: string };
     memoryPalaceConfig?: { embedding: { baseUrl: string; apiKey: string; model: string; dimensions: number }; lightLLM: DialogueApiConfig };
@@ -473,7 +481,7 @@ export const useChatAI = ({
     showError,
     setMessages,
     loadRefreshMessages,
-    onStreamPreviewHandover,
+    onStreamPreviewHandover, onReplyComplete,
     realtimeConfig,  // 新增
     translationConfig,
     memoryPalaceConfig,
@@ -2436,6 +2444,17 @@ export const useChatAI = ({
                 sarModuleSurface: assistantSurfaceMeta,
             }));
             replyRun.markCompleted();
+
+            // 仅成功落库后通知外部；异步任务失败不得影响正常聊天。
+            void Promise.resolve().then(() => onReplyComplete?.({
+                charId: char.id,
+                character: char,
+                reply: sarReply.canonical,
+                contextMessages: contextMsgs,
+            })).catch(error => {
+                console.warn('[CharacterImage] 回复完成回调失败:', error);
+            });
+
             // 最后一批正式消息已交给 setMessages；同一轮更新撤掉预览，不再逐条补弹。
             setStreamingBubbles([]);
             setStreamingThinking('');

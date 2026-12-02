@@ -83,6 +83,7 @@ import VersionInfo from '../components/settings/VersionInfo';
 import LegalAboutLinks from '../components/legal/LegalAboutLinks';
 import SullySupportEntry, { SupportIcon } from '../components/settings/SullySupportEntry';
 import ApiCallLogModal from '../components/settings/ApiCallLogModal';
+import CharacterImageSettings from '../components/settings/CharacterImageSettings';
 import StorageUsagePanel from '../components/settings/StorageUsagePanel';
 import WebCacheControl from '../components/settings/WebCacheControl';
 import McpConnectionConsole from '../components/settings/McpConnectionConsole';
@@ -2939,6 +2940,22 @@ const Settings: React.FC = () => {
               </div>
             )}
             </SettingsTabs>
+        </SettingsSection>}
+
+        {/* 独立角色生图配置：不复用主对话或识图 API */}
+        {(!entry || section === 'api') && <SettingsSection
+            title="角色生图"
+            icon={
+                <div className="p-2 bg-violet-100/70 rounded-xl text-violet-600">
+                    <svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24" strokeWidth={1.7} stroke="currentColor" className="w-4 h-4">
+                        <rect x="3" y="3" width="18" height="18" rx="3" />
+                        <circle cx="8.5" cy="8.5" r="1.5" />
+                        <path strokeLinecap="round" strokeLinejoin="round" d="m21 15-5-5L5 21" />
+                    </svg>
+                </div>
+            }
+        >
+            <CharacterImageSettings />
         </SettingsSection>}
 
         {/* 语音与写歌 — 非 LLM 类 API，不会跟随预设切换 */}
